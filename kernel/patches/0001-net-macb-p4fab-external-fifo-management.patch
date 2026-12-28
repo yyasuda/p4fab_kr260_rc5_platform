@@ -1,0 +1,1265 @@
+--- a/drivers/net/ethernet/cadence/macb.h
++++ b/drivers/net/ethernet/cadence/macb.h
+@@ -12,8 +12,11 @@
+ #include <linux/ptp_clock_kernel.h>
+ #include <linux/net_tstamp.h>
+ #include <linux/interrupt.h>
++#include <linux/mutex.h>
+ #include <linux/phy/phy.h>
+ 
++struct regmap;
++
+ #if defined(CONFIG_ARCH_DMA_ADDR_T_64BIT) || defined(CONFIG_MACB_USE_HWSTAMP)
+ #define MACB_EXT_DESC
+ #endif
+@@ -82,6 +85,7 @@
+ #define GEM_NCFGR		0x0004 /* Network Config */
+ #define GEM_USRIO		0x000c /* User IO */
+ #define GEM_DMACFG		0x0010 /* DMA Configuration */
++#define GEM_EXT_FIFO_IF		0x004c /* External FIFO interface select */
+ #define GEM_PBUFRXCUT		0x0044 /* RX Partial Store and Forward */
+ #define GEM_JML			0x0048 /* Jumbo Max Length */
+ #define GEM_HS_MAC_CONFIG	0x0050 /* GEM high speed config */
+@@ -294,6 +298,8 @@
+ #define MACB_EFRHD_SIZE		1
+ #define MACB_IRXFCS_OFFSET	19
+ #define MACB_IRXFCS_SIZE	1
++#define MACB_DCPF_OFFSET	23 /* Disable copy of pause frames */
++#define MACB_DCPF_SIZE		1
+ 
+ /* GEM specific NCR bitfields. */
+ #define GEM_ENABLE_HS_MAC_OFFSET	31
+@@ -1183,6 +1189,12 @@
+ 	u32 usrio;
+ };
+ 
++enum macb_extfifo_role {
++	MACB_EXTFIFO_ROLE_NONE,
++	MACB_EXTFIFO_ROLE_DATAPATH,
++	MACB_EXTFIFO_ROLE_MDIO_OWNER,
++};
++
+ struct macb_usrio_config {
+ 	u32 mii;
+ 	u32 rmii;
+@@ -1342,6 +1354,30 @@
+ 
+ 	struct macb_pm_data pm_data;
+ 	const struct macb_usrio_config *usrio;
++
++	/* Evaluation-only ZynqMP external FIFO management mode. */
++	enum {
++		MACB_EXTFIFO_BOOTSTRAP,
++		MACB_EXTFIFO_REARMING,
++		MACB_EXTFIFO_RUN,
++		MACB_EXTFIFO_QUIESCING,
++	} ext_fifo_state;
++	bool			ext_fifo_management;
++	bool			ext_fifo_phy_connected;
++	enum macb_extfifo_role ext_fifo_role;
++	bool			ext_fifo_sgmii_powered;
++	/* Serializes state changes and Linux/PL ownership handshakes. */
++	struct mutex		ext_fifo_lock;
++	struct regmap		*ext_fifo_ctrl;
++	u32			ext_fifo_ctrl_offset;
++	struct regmap		*ext_fifo_pause_cfg;
++	u32			ext_fifo_pause_cfg_offset;
++	u32			ext_fifo_pause_generation;
++	u32			ext_fifo_pause_refresh;
++	u16			ext_fifo_pause_quantum;
++	u8			ext_fifo_pause_xoff;
++	u8			ext_fifo_pause_xon;
++	bool			ext_fifo_pause_config_valid;
+ };
+ 
+ #ifdef CONFIG_MACB_USE_HWSTAMP
+@@ -1410,4 +1446,3 @@
+ };
+ 
+ #endif /* _MACB_H */
+-
+--- a/drivers/net/ethernet/cadence/macb_main.c
++++ b/drivers/net/ethernet/cadence/macb_main.c
+@@ -38,6 +38,9 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/ptp_classify.h>
+ #include <linux/reset.h>
++#include <linux/regmap.h>
++#include <linux/mfd/syscon.h>
++#include <linux/delay.h>
+ #include <linux/firmware/xlnx-zynqmp.h>
+ #include <linux/inetdevice.h>
+ #include "macb.h"
+@@ -89,6 +92,15 @@
+ #define MACB_WOL_HAS_MAGIC_PACKET	(0x1 << 0)
+ #define MACB_WOL_ENABLED		(0x1 << 1)
+ 
++#define GEM_EXT_FIFO_ENABLE		BIT(0)
++#define GEM_DCFG6_HOST_IF_SOFT_SELECT	BIT(22)
++
++/* One-word Linux/PL ownership handshake in an evaluation PL syscon. */
++#define MACB_EXTFIFO_CTRL_READY		BIT(0) /* Linux -> PL */
++#define MACB_EXTFIFO_CTRL_IDLE		BIT(1) /* PL -> Linux */
++#define MACB_EXTFIFO_CTRL_ALIVE		BIT(2) /* PL -> Linux */
++#define MACB_EXTFIFO_QUIESCE_US		10000
++
+ #define HS_SPEED_10000M			4
+ #define MACB_SERDES_RATE_10G		1
+ 
+@@ -642,6 +654,452 @@
+ 	.pcs_config = macb_pcs_config,
+ };
+ 
++static int macb_extfifo_set_ready(struct macb *bp, bool ready)
++{
++	/* Status bits are write-ignored by the CSR; avoid an MMIO read here. */
++	return regmap_write(bp->ext_fifo_ctrl, bp->ext_fifo_ctrl_offset,
++			    ready ? MACB_EXTFIFO_CTRL_READY : 0);
++}
++
++static void macb_extfifo_stop_mac(struct macb *bp)
++{
++	u32 ctrl = macb_readl(bp, NCR);
++
++	ctrl &= ~(MACB_BIT(RE) | MACB_BIT(TE));
++	macb_writel(bp, NCR, ctrl);
++}
++
++static int macb_extfifo_ensure_rx_policy(struct macb *bp)
++{
++	u32 cfg = gem_readl(bp, NCFGR);
++	u32 mask = MACB_BIT(CAF) | MACB_BIT(PAE) | MACB_BIT(DRFCS) |
++		   MACB_BIT(DCPF);
++
++	if ((cfg & mask) != mask)
++		gem_writel(bp, NCFGR, cfg | mask);
++
++	return (gem_readl(bp, NCFGR) & mask) == mask ? 0 : -EIO;
++}
++
++static int macb_extfifo_quiesce(struct macb *bp)
++{
++	unsigned int elapsed = 0;
++	unsigned int val;
++	int err;
++
++	err = macb_extfifo_set_ready(bp, false);
++	if (err)
++		return err;
++
++	do {
++		err = regmap_read(bp->ext_fifo_ctrl, bp->ext_fifo_ctrl_offset,
++				  &val);
++		if (err)
++			return err;
++		/* A reset PL is unable to issue a GEM MMIO command. */
++		if (!(val & MACB_EXTFIFO_CTRL_ALIVE) ||
++		    (val & MACB_EXTFIFO_CTRL_IDLE))
++			return 0;
++		usleep_range(50, 100);
++		elapsed += 100;
++	} while (elapsed < MACB_EXTFIFO_QUIESCE_US);
++
++	return -ETIMEDOUT;
++}
++
++static int macb_extfifo_publish_ready(struct macb *bp)
++{
++	unsigned int val;
++	int err;
++
++	err = regmap_read(bp->ext_fifo_ctrl, bp->ext_fifo_ctrl_offset, &val);
++	if (err)
++		return err;
++	if ((val & (MACB_EXTFIFO_CTRL_ALIVE | MACB_EXTFIFO_CTRL_IDLE)) !=
++	    (MACB_EXTFIFO_CTRL_ALIVE | MACB_EXTFIFO_CTRL_IDLE))
++		return -EAGAIN;
++
++	return macb_extfifo_set_ready(bp, true);
++}
++
++static int macb_extfifo_pause_verify(struct macb *bp);
++
++static int macb_extfifo_reload_prepare(struct macb *bp)
++{
++	int err;
++
++	mutex_lock(&bp->ext_fifo_lock);
++	if (bp->ext_fifo_state == MACB_EXTFIFO_BOOTSTRAP) {
++		/* The boot PL may not decode the CSR.  Do not touch it here. */
++		macb_extfifo_stop_mac(bp);
++		err = 0;
++		goto out;
++	}
++	if (bp->ext_fifo_state != MACB_EXTFIFO_RUN) {
++		err = -EBUSY;
++		goto out;
++	}
++
++	bp->ext_fifo_state = MACB_EXTFIFO_QUIESCING;
++	err = macb_extfifo_quiesce(bp);
++	macb_extfifo_stop_mac(bp);
++	/* Success and failure both end in the no-CSR bootstrap state. */
++	bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++out:
++	mutex_unlock(&bp->ext_fifo_lock);
++	return err;
++}
++
++static int macb_extfifo_reload_rearm(struct macb *bp)
++{
++	u32 ctrl;
++	int err;
++
++	mutex_lock(&bp->ext_fifo_lock);
++	if (bp->ext_fifo_state != MACB_EXTFIFO_BOOTSTRAP) {
++		err = -EINVAL;
++		goto out;
++	}
++	bp->ext_fifo_state = MACB_EXTFIFO_REARMING;
++
++	/* The reloaded controller must first observe READY low. */
++	err = macb_extfifo_set_ready(bp, false);
++	if (err)
++		goto fail;
++	usleep_range(50, 100);
++
++	if (!(gem_readl(bp, EXT_FIFO_IF) & GEM_EXT_FIFO_ENABLE)) {
++		err = -EIO;
++		goto fail;
++	}
++	if (!bp->ext_fifo_pause_config_valid) {
++		err = -EINVAL;
++		goto fail;
++	}
++	err = macb_extfifo_pause_verify(bp);
++	if (err)
++		goto fail;
++	err = macb_extfifo_ensure_rx_policy(bp);
++	if (err)
++		goto fail;
++
++	err = 0;
++	if (netif_carrier_ok(bp->dev)) {
++		ctrl = macb_readl(bp, NCR);
++		ctrl |= MACB_BIT(RE) | MACB_BIT(TE) | MACB_BIT(MPE);
++		macb_writel(bp, NCR, ctrl);
++		err = macb_extfifo_publish_ready(bp);
++		if (err)
++			goto fail;
++	}
++
++	bp->ext_fifo_state = MACB_EXTFIFO_RUN;
++	goto out;
++fail:
++	macb_extfifo_stop_mac(bp);
++	bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++out:
++	/* Failure deliberately leaves RE/TE off and READY low. */
++	mutex_unlock(&bp->ext_fifo_lock);
++	return err;
++}
++
++static ssize_t external_fifo_reload_show(struct device *device,
++					 struct device_attribute *attr, char *buf)
++{
++	struct net_device *ndev = dev_get_drvdata(device);
++	struct macb *bp = netdev_priv(ndev);
++	const char *state;
++
++	mutex_lock(&bp->ext_fifo_lock);
++	switch (bp->ext_fifo_state) {
++	case MACB_EXTFIFO_BOOTSTRAP:
++		state = "bootstrap";
++		break;
++	case MACB_EXTFIFO_REARMING:
++		state = "rearming";
++		break;
++	case MACB_EXTFIFO_RUN:
++		state = "run";
++		break;
++	case MACB_EXTFIFO_QUIESCING:
++		state = "quiescing";
++		break;
++	default:
++		state = "invalid";
++		break;
++	}
++	mutex_unlock(&bp->ext_fifo_lock);
++
++	return sysfs_emit(buf, "%s\n", state);
++}
++
++static ssize_t external_fifo_reload_store(struct device *device,
++					  struct device_attribute *attr,
++					  const char *buf, size_t count)
++{
++	struct net_device *ndev = dev_get_drvdata(device);
++	struct macb *bp = netdev_priv(ndev);
++	int err;
++
++	if (!bp->ext_fifo_management)
++		return -EOPNOTSUPP;
++
++	rtnl_lock();
++	if (sysfs_streq(buf, "prepare"))
++		err = macb_extfifo_reload_prepare(bp);
++	else if (sysfs_streq(buf, "rearm"))
++		err = macb_extfifo_reload_rearm(bp);
++	else
++		err = -EINVAL;
++	rtnl_unlock();
++
++	return err ? err : count;
++}
++static DEVICE_ATTR_RW(external_fifo_reload);
++
++#define GEM_EXTFIFO_PAUSE_QUANTUM	0x003c
++#define EXT_CFG_XOFF			0x00
++#define EXT_CFG_XON			0x04
++#define EXT_CFG_REFRESH			0x08
++#define EXT_CFG_STATUS			0x0c
++#define EXT_CFG_CONTROL			0x10
++#define EXT_CFG_ACTIVE_XOFF		0x14
++#define EXT_CFG_ACTIVE_XON		0x18
++#define EXT_CFG_ACTIVE_REFRESH		0x1c
++#define EXT_CFG_GENERATION		0x20
++#define EXT_CFG_APPLY			BIT(0)
++#define EXT_CFG_ACTIVE_VALID		BIT(1)
++#define EXT_CFG_ERROR			BIT(2)
++#define EXT_CFG_BUSY			BIT(3)
++#define EXT_CFG_DIRTY			BIT(4)
++
++struct macb_pause_user_cfg {
++	u32 refresh;
++	u16 quantum;
++	u8 xoff;
++	u8 xon;
++};
++
++static int macb_extfifo_pause_parse(const char *buf,
++				    struct macb_pause_user_cfg *cfg)
++{
++	char *copy, *cursor, *token;
++	unsigned int seen = 0;
++	int err = -EINVAL;
++
++	copy = kstrdup(buf, GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++	cursor = copy;
++	while ((token = strsep(&cursor, " \t\n")) != NULL) {
++		char *value;
++		unsigned int bit;
++
++		if (!*token)
++			continue;
++		value = strchr(token, '=');
++		if (!value)
++			goto out;
++		*value++ = '\0';
++		if (!strcmp(token, "quantum")) {
++			bit = BIT(0);
++			err = kstrtou16(value, 0, &cfg->quantum);
++			if (err || !cfg->quantum)
++				goto out;
++		} else if (!strcmp(token, "refresh_cycles")) {
++			bit = BIT(1);
++			err = kstrtou32(value, 0, &cfg->refresh);
++			if (err || !cfg->refresh)
++				goto out;
++		} else if (!strcmp(token, "xoff_threshold")) {
++			bit = BIT(2);
++			err = kstrtou8(value, 0, &cfg->xoff);
++			if (err || cfg->xoff >= 32)
++				goto out;
++		} else if (!strcmp(token, "xon_threshold")) {
++			bit = BIT(3);
++			err = kstrtou8(value, 0, &cfg->xon);
++			if (err || cfg->xon >= 32)
++				goto out;
++		} else {
++			goto out;
++		}
++		if (seen & bit)
++			goto out;
++		seen |= bit;
++	}
++	err = seen == GENMASK(3, 0) && cfg->xon < cfg->xoff ? 0 : -EINVAL;
++out:
++	kfree(copy);
++	return err;
++}
++
++static int macb_extfifo_pause_verify(struct macb *bp)
++{
++	unsigned int status, value;
++	int err;
++
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_GENERATION, &value);
++	if (err || value != bp->ext_fifo_pause_generation)
++		return err ?: -ESTALE;
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_STATUS, &status);
++	if (err)
++		return err;
++	if (!(status & EXT_CFG_ACTIVE_VALID) ||
++	    status & (EXT_CFG_ERROR | EXT_CFG_BUSY | EXT_CFG_DIRTY))
++		return -EBUSY;
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_ACTIVE_XOFF, &value);
++	if (err || value != bp->ext_fifo_pause_xoff)
++		return err ?: -EIO;
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_ACTIVE_XON, &value);
++	if (err || value != bp->ext_fifo_pause_xon)
++		return err ?: -EIO;
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_ACTIVE_REFRESH, &value);
++	if (err || value != bp->ext_fifo_pause_refresh)
++		return err ?: -EIO;
++	if ((macb_readl(bp, PFR) & 0xffff) != bp->ext_fifo_pause_quantum)
++		return -EIO;
++	return 0;
++}
++
++static int macb_extfifo_pause_apply(struct macb *bp,
++				    const struct macb_pause_user_cfg *cfg)
++{
++	unsigned int ncr, ctrl, status, elapsed = 0;
++	int err;
++
++	if (bp->ext_fifo_state != MACB_EXTFIFO_BOOTSTRAP)
++		return -EBUSY;
++	ncr = macb_readl(bp, NCR);
++	if (ncr & (MACB_BIT(RE) | MACB_BIT(TE)))
++		return -EBUSY;
++	err = regmap_read(bp->ext_fifo_ctrl, bp->ext_fifo_ctrl_offset, &ctrl);
++	if (err || (ctrl & 7) != (MACB_EXTFIFO_CTRL_IDLE | MACB_EXTFIFO_CTRL_ALIVE))
++		return err ?: -EBUSY;
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_GENERATION, &status);
++	if (err || status != bp->ext_fifo_pause_generation)
++		return err ?: -ESTALE;
++	macb_writel(bp, PFR, (macb_readl(bp, PFR) & ~0xffff) | cfg->quantum);
++	if ((macb_readl(bp, PFR) & 0xffff) != cfg->quantum)
++		return -EIO;
++	err = regmap_write(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_XOFF, cfg->xoff);
++	if (err)
++		return err;
++	err = regmap_write(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_XON, cfg->xon);
++	if (err)
++		return err;
++	err = regmap_write(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_REFRESH, cfg->refresh);
++	if (err)
++		return err;
++	err = regmap_write(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_CONTROL, EXT_CFG_APPLY);
++	if (err)
++		return err;
++	do {
++		err = regmap_read(bp->ext_fifo_pause_cfg,
++			bp->ext_fifo_pause_cfg_offset + EXT_CFG_STATUS, &status);
++		if (err)
++			return err;
++		if (!(status & EXT_CFG_BUSY))
++			break;
++		usleep_range(50, 100);
++		elapsed += 100;
++	} while (elapsed < MACB_EXTFIFO_QUIESCE_US);
++	if (status & (EXT_CFG_BUSY | EXT_CFG_ERROR | EXT_CFG_DIRTY))
++		return -ETIMEDOUT;
++	bp->ext_fifo_pause_quantum = cfg->quantum;
++	bp->ext_fifo_pause_refresh = cfg->refresh;
++	bp->ext_fifo_pause_xoff = cfg->xoff;
++	bp->ext_fifo_pause_xon = cfg->xon;
++	bp->ext_fifo_pause_config_valid = true;
++	return macb_extfifo_pause_verify(bp);
++}
++
++static ssize_t external_fifo_pause_config_show(struct device *device,
++					struct device_attribute *attr, char *buf)
++{
++	struct net_device *ndev = dev_get_drvdata(device);
++	struct macb *bp = netdev_priv(ndev);
++	unsigned int status, generation, active_xoff, active_xon;
++	unsigned int active_refresh, quantum;
++	int err;
++
++	mutex_lock(&bp->ext_fifo_lock);
++	if (!bp->ext_fifo_pause_config_valid) {
++		mutex_unlock(&bp->ext_fifo_lock);
++		return sysfs_emit(buf, "pl=unavailable\n");
++	}
++	quantum = macb_readl(bp, PFR) & 0xffff;
++	err = regmap_read(bp->ext_fifo_pause_cfg,
++		bp->ext_fifo_pause_cfg_offset + EXT_CFG_STATUS, &status);
++	if (!err)
++		err = regmap_read(bp->ext_fifo_pause_cfg,
++			bp->ext_fifo_pause_cfg_offset + EXT_CFG_GENERATION,
++			&generation);
++	if (!err)
++		err = regmap_read(bp->ext_fifo_pause_cfg,
++			bp->ext_fifo_pause_cfg_offset + EXT_CFG_ACTIVE_XOFF,
++			&active_xoff);
++	if (!err)
++		err = regmap_read(bp->ext_fifo_pause_cfg,
++			bp->ext_fifo_pause_cfg_offset + EXT_CFG_ACTIVE_XON,
++			&active_xon);
++	if (!err)
++		err = regmap_read(bp->ext_fifo_pause_cfg,
++			bp->ext_fifo_pause_cfg_offset + EXT_CFG_ACTIVE_REFRESH,
++			&active_refresh);
++	mutex_unlock(&bp->ext_fifo_lock);
++	if (err)
++		return err;
++	return sysfs_emit(buf,
++		"cached_quantum=%u cached_refresh_cycles=%u cached_xoff_threshold=%u cached_xon_threshold=%u gem_quantum=%u active_refresh_cycles=%u active_xoff_threshold=%u active_xon_threshold=%u status=0x%08x generation=0x%08x\n",
++		bp->ext_fifo_pause_quantum, bp->ext_fifo_pause_refresh,
++		bp->ext_fifo_pause_xoff, bp->ext_fifo_pause_xon,
++		quantum, active_refresh, active_xoff, active_xon,
++		status, generation);
++}
++
++static ssize_t external_fifo_pause_config_store(struct device *device,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct net_device *ndev = dev_get_drvdata(device);
++	struct macb *bp = netdev_priv(ndev);
++	struct macb_pause_user_cfg cfg = {};
++	int err;
++
++	err = macb_extfifo_pause_parse(buf, &cfg);
++	if (err)
++		return err;
++	rtnl_lock();
++	mutex_lock(&bp->ext_fifo_lock);
++	err = macb_extfifo_pause_apply(bp, &cfg);
++	mutex_unlock(&bp->ext_fifo_lock);
++	rtnl_unlock();
++	return err ? err : count;
++}
++static DEVICE_ATTR_RW(external_fifo_pause_config);
++
++static bool macb_extfifo_is_datapath(const struct macb *bp)
++{
++	return bp->ext_fifo_role == MACB_EXTFIFO_ROLE_DATAPATH;
++}
++
++static bool macb_extfifo_is_mdio_owner(const struct macb *bp)
++{
++	return bp->ext_fifo_role == MACB_EXTFIFO_ROLE_MDIO_OWNER;
++}
++
+ static void macb_mac_config(struct phylink_config *config, unsigned int mode,
+ 			    const struct phylink_link_state *state)
+ {
+@@ -650,6 +1108,24 @@
+ 	unsigned long flags;
+ 	u32 old_ctrl, ctrl;
+ 	u32 old_ncr, ncr;
++	bool extfifo_run = false;
++	int err;
++
++	if (macb_extfifo_is_datapath(bp)) {
++		mutex_lock(&bp->ext_fifo_lock);
++		extfifo_run = bp->ext_fifo_state == MACB_EXTFIFO_RUN;
++		if (extfifo_run && netif_carrier_ok(ndev)) {
++			err = macb_extfifo_quiesce(bp);
++			if (err) {
++				macb_extfifo_stop_mac(bp);
++				bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++				mutex_unlock(&bp->ext_fifo_lock);
++				netdev_err(ndev, "external FIFO quiesce failed on MAC config: %d\n",
++					   err);
++				return;
++			}
++		}
++	}
+ 
+ 	spin_lock_irqsave(&bp->lock, flags);
+ 
+@@ -678,7 +1154,7 @@
+ 	if (old_ctrl ^ ctrl)
+ 		macb_or_gem_writel(bp, NCFGR, ctrl);
+ 
+-	if (old_ncr ^ ncr)
++	if (!bp->ext_fifo_management && (old_ncr ^ ncr))
+ 		macb_or_gem_writel(bp, NCR, ncr);
+ 
+ 	/* Disable AN for SGMII fixed link configuration, enable otherwise.
+@@ -698,6 +1174,18 @@
+ 	}
+ 
+ 	spin_unlock_irqrestore(&bp->lock, flags);
++	if (macb_extfifo_is_datapath(bp)) {
++		if (extfifo_run && netif_carrier_ok(ndev)) {
++			err = macb_extfifo_publish_ready(bp);
++			if (err) {
++				macb_extfifo_stop_mac(bp);
++				bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++				netdev_err(ndev, "external FIFO ready publish failed on MAC config: %d\n",
++					   err);
++			}
++		}
++		mutex_unlock(&bp->ext_fifo_lock);
++	}
+ }
+ 
+ static void macb_mac_link_down(struct phylink_config *config, unsigned int mode,
+@@ -708,6 +1196,30 @@
+ 	struct macb_queue *queue;
+ 	unsigned int q;
+ 	u32 ctrl;
++	int err;
++
++	if (macb_extfifo_is_mdio_owner(bp)) {
++		macb_extfifo_stop_mac(bp);
++		netif_carrier_off(ndev);
++		return;
++	}
++
++	if (macb_extfifo_is_datapath(bp)) {
++		mutex_lock(&bp->ext_fifo_lock);
++		if (bp->ext_fifo_state == MACB_EXTFIFO_RUN) {
++			err = macb_extfifo_quiesce(bp);
++			if (err) {
++				bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++				netdev_err(ndev, "external FIFO quiesce failed on link-down: %d\n",
++					   err);
++			}
++		}
++
++		macb_extfifo_stop_mac(bp);
++		mutex_unlock(&bp->ext_fifo_lock);
++		netif_carrier_off(ndev);
++		return;
++	}
+ 
+ 	if (!(bp->caps & MACB_CAPS_MACB_IS_EMAC))
+ 		for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue)
+@@ -733,6 +1245,24 @@
+ 	unsigned long flags;
+ 	unsigned int q;
+ 	u32 ctrl;
++	bool extfifo_run = false;
++	int err;
++
++	if (macb_extfifo_is_datapath(bp)) {
++		mutex_lock(&bp->ext_fifo_lock);
++		extfifo_run = bp->ext_fifo_state == MACB_EXTFIFO_RUN;
++		if (extfifo_run) {
++			err = macb_extfifo_quiesce(bp);
++			if (err) {
++				macb_extfifo_stop_mac(bp);
++				bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++				mutex_unlock(&bp->ext_fifo_lock);
++				netdev_err(ndev, "external FIFO quiesce failed on link-up: %d\n",
++					   err);
++				return;
++			}
++		}
++	}
+ 
+ 	spin_lock_irqsave(&bp->lock, flags);
+ 
+@@ -758,7 +1288,9 @@
+ 		if (rx_pause)
+ 			ctrl |= MACB_BIT(PAE);
+ 
+-		for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue) {
++		for (q = 0, queue = bp->queues;
++		     !bp->ext_fifo_management && q < bp->num_queues;
++		     ++q, ++queue) {
+ 			queue->tx_head = 0;
+ 			queue->tx_tail = 0;
+ 			queue_writel(queue, IER,
+@@ -776,13 +1308,47 @@
+ 
+ 	if (!(bp->caps & MACB_CAPS_MACB_IS_EMAC))
+ 		macb_set_tx_clk(bp, speed);
++	if (macb_extfifo_is_mdio_owner(bp)) {
++		macb_extfifo_stop_mac(bp);
++		return;
++	}
++	if (macb_extfifo_is_datapath(bp)) {
++		err = macb_extfifo_ensure_rx_policy(bp);
++		if (err) {
++			macb_extfifo_stop_mac(bp);
++			bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++			mutex_unlock(&bp->ext_fifo_lock);
++			netdev_err(ndev, "external FIFO RX policy did not read back: %d\n",
++				   err);
++			return;
++		}
++	}
+ 
+-	/* Enable Rx and Tx; Enable PTP unicast */
++	/* Enable Rx and Tx only after the evaluation PL has been rearmed. */
+ 	ctrl = macb_readl(bp, NCR);
+ 	if (gem_has_ptp(bp))
+ 		ctrl |= MACB_BIT(PTPUNI);
+ 
+-	macb_writel(bp, NCR, ctrl | MACB_BIT(RE) | MACB_BIT(TE));
++	if (!bp->ext_fifo_management || extfifo_run)
++		ctrl |= MACB_BIT(RE) | MACB_BIT(TE);
++	else
++		ctrl &= ~(MACB_BIT(RE) | MACB_BIT(TE));
++	macb_writel(bp, NCR, ctrl);
++	if (macb_extfifo_is_datapath(bp)) {
++		err = 0;
++		if (extfifo_run) {
++			err = macb_extfifo_publish_ready(bp);
++			if (err) {
++				macb_extfifo_stop_mac(bp);
++				bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++			}
++		}
++		mutex_unlock(&bp->ext_fifo_lock);
++		if (err)
++			netdev_err(ndev, "external FIFO ready publish failed: %d\n",
++				   err);
++		return;
++	}
+ 
+ 	netif_tx_wake_all_queues(ndev);
+ }
+@@ -883,6 +1449,8 @@
+ 
+ 	bp->phylink_config.mac_capabilities = MAC_ASYM_PAUSE |
+ 		MAC_10 | MAC_100;
++	if (macb_extfifo_is_datapath(bp) || macb_extfifo_is_mdio_owner(bp))
++		bp->phylink_config.mac_capabilities |= MAC_SYM_PAUSE;
+ 
+ 	__set_bit(PHY_INTERFACE_MODE_MII,
+ 		  bp->phylink_config.supported_interfaces);
+@@ -3070,6 +3638,34 @@
+ 	return 0;
+ }
+ 
++static int macb_extfifo_open(struct net_device *dev)
++{
++	/* Management shell only: PHY/MAC lifetime is probe-to-remove. */
++	netif_start_queue(dev);
++	return 0;
++}
++
++static int macb_extfifo_close(struct net_device *dev)
++{
++	/* Administrative state must not alter the external FIFO datapath. */
++	netif_stop_queue(dev);
++	return 0;
++}
++
++static netdev_tx_t macb_extfifo_drop_xmit(struct sk_buff *skb,
++					  struct net_device *dev)
++{
++	dev->stats.tx_dropped++;
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static struct net_device_stats *macb_extfifo_get_stats(struct net_device *dev)
++{
++	/* Do not consume GEM statistics owned by the PL PAUSE controller. */
++	return &dev->stats;
++}
++
+ static void gem_update_stats(struct macb *bp)
+ {
+ 	struct macb_queue *queue;
+@@ -3934,6 +4530,14 @@
+ 	.ndo_hwtstamp_get	= macb_hwtstamp_get,
+ };
+ 
++static const struct net_device_ops macb_extfifo_netdev_ops = {
++	.ndo_open		= macb_extfifo_open,
++	.ndo_stop		= macb_extfifo_close,
++	.ndo_start_xmit		= macb_extfifo_drop_xmit,
++	.ndo_get_stats		= macb_extfifo_get_stats,
++	.ndo_validate_addr	= eth_validate_addr,
++};
++
+ /* Configure peripheral capabilities according to device tree
+  * and integration options used
+  */
+@@ -4119,8 +4723,10 @@
+ 		queue = &bp->queues[q];
+ 		queue->bp = bp;
+ 		spin_lock_init(&queue->tx_ptr_lock);
+-		netif_napi_add(dev, &queue->napi_rx, macb_rx_poll);
+-		netif_napi_add(dev, &queue->napi_tx, macb_tx_poll);
++		if (!bp->ext_fifo_management) {
++			netif_napi_add(dev, &queue->napi_rx, macb_rx_poll);
++			netif_napi_add(dev, &queue->napi_tx, macb_tx_poll);
++		}
+ 		if (hw_q) {
+ 			queue->ISR  = GEM_ISR(hw_q - 1);
+ 			queue->IER  = GEM_IER(hw_q - 1);
+@@ -4156,21 +4762,24 @@
+ 		 * must remove the optional gaps that could exist in the
+ 		 * hardware queue mask.
+ 		 */
+-		queue->irq = platform_get_irq(pdev, q);
+-		err = devm_request_irq(&pdev->dev, queue->irq, macb_interrupt,
+-				       IRQF_SHARED, dev->name, queue);
+-		if (err) {
+-			dev_err(&pdev->dev,
+-				"Unable to request IRQ %d (error %d)\n",
+-				queue->irq, err);
+-			return err;
+-		}
++		if (!bp->ext_fifo_management) {
++			queue->irq = platform_get_irq(pdev, q);
++			err = devm_request_irq(&pdev->dev, queue->irq, macb_interrupt,
++					       IRQF_SHARED, dev->name, queue);
++			if (err) {
++				dev_err(&pdev->dev,
++					"Unable to request IRQ %d (error %d)\n",
++					queue->irq, err);
++				return err;
++			}
+ 
+-		INIT_WORK(&queue->tx_error_task, macb_tx_error_task);
++			INIT_WORK(&queue->tx_error_task, macb_tx_error_task);
++		}
+ 		q++;
+ 	}
+ 
+-	dev->netdev_ops = &macb_netdev_ops;
++	dev->netdev_ops = bp->ext_fifo_management ?
++		&macb_extfifo_netdev_ops : &macb_netdev_ops;
+ 
+ 	/* setup appropriated routines according to adapter type */
+ 	if (macb_is_gem(bp)) {
+@@ -4178,7 +4787,8 @@
+ 		bp->macbgem_ops.mog_free_rx_buffers = gem_free_rx_buffers;
+ 		bp->macbgem_ops.mog_init_rings = gem_init_rings;
+ 		bp->macbgem_ops.mog_rx = gem_rx;
+-		dev->ethtool_ops = &gem_ethtool_ops;
++		if (!bp->ext_fifo_management)
++			dev->ethtool_ops = &gem_ethtool_ops;
+ 	} else {
+ 		bp->macbgem_ops.mog_alloc_rx_buffers = macb_alloc_rx_buffers;
+ 		bp->macbgem_ops.mog_free_rx_buffers = macb_free_rx_buffers;
+@@ -4188,6 +4798,8 @@
+ 	}
+ 
+ 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
++	if (bp->ext_fifo_management)
++		dev->priv_flags |= IFF_NO_QUEUE;
+ 
+ 	/* Set features */
+ 	dev->hw_features = NETIF_F_SG;
+@@ -4202,6 +4814,10 @@
+ 	if (bp->caps & MACB_CAPS_SG_DISABLED)
+ 		dev->hw_features &= ~NETIF_F_SG;
+ 	dev->features = dev->hw_features;
++	if (bp->ext_fifo_management) {
++		dev->hw_features = 0;
++		dev->features = 0;
++	}
+ 
+ 	/* Check RX Flow Filters support.
+ 	 * Max Rx flows set by availability of screeners & compare regs:
+@@ -4992,6 +5608,139 @@
+ 	.jumbo_max_len = 10240,
+ };
+ 
++static int macb_extfifo_parse_dt(struct macb *bp, struct resource *regs)
++{
++	struct device_node *np = bp->pdev->dev.of_node;
++	const char *role;
++	bool legacy;
++	int err;
++
++	legacy = of_property_read_bool(np, "xlnx,external-fifo-management");
++	err = of_property_read_string(np, "xlnx,external-fifo-role", &role);
++	if (!legacy && err == -EINVAL)
++		return 0;
++	if (err && err != -EINVAL)
++		return dev_err_probe(&bp->pdev->dev, err,
++				     "invalid external FIFO role\n");
++
++	if (!err) {
++		if (!strcmp(role, "datapath"))
++			bp->ext_fifo_role = MACB_EXTFIFO_ROLE_DATAPATH;
++		else if (!strcmp(role, "mdio-owner"))
++			bp->ext_fifo_role = MACB_EXTFIFO_ROLE_MDIO_OWNER;
++		else
++			return dev_err_probe(&bp->pdev->dev, -EINVAL,
++					     "unsupported external FIFO role %s\n", role);
++	} else {
++		/* Backward compatible 06d ABI: legacy GEM1 is DATAPATH. */
++		bp->ext_fifo_role = MACB_EXTFIFO_ROLE_DATAPATH;
++	}
++
++	if (!of_device_is_compatible(np, "xlnx,zynqmp-gem") ||
++	    (regs->start != 0xff0b0000 && regs->start != 0xff0c0000))
++		return dev_err_probe(&bp->pdev->dev, -EINVAL,
++				     "management-only mode is restricted to ZynqMP GEM0/GEM1\n");
++	if (macb_extfifo_is_mdio_owner(bp) && regs->start != 0xff0c0000)
++		return dev_err_probe(&bp->pdev->dev, -EINVAL,
++				     "MDIO-owner role is restricted to ZynqMP GEM1\n");
++
++	bp->ext_fifo_management = true;
++	bp->ext_fifo_state = MACB_EXTFIFO_BOOTSTRAP;
++	if (macb_extfifo_is_mdio_owner(bp)) {
++		if (of_find_property(np, "xlnx,external-fifo-control", NULL) ||
++		    of_find_property(np, "xlnx,external-fifo-control-offset", NULL) ||
++		    of_find_property(np, "xlnx,external-fifo-pause-config", NULL) ||
++		    of_find_property(np, "xlnx,external-fifo-pause-config-offset", NULL) ||
++		    of_find_property(np, "xlnx,external-fifo-pause-generation", NULL))
++			return dev_err_probe(&bp->pdev->dev, -EINVAL,
++					     "MDIO-owner role must not reference PL lifecycle/PAUSE CSR\n");
++		return 0;
++	}
++
++	bp->ext_fifo_ctrl = syscon_regmap_lookup_by_phandle(np, "xlnx,external-fifo-control");
++	if (IS_ERR(bp->ext_fifo_ctrl))
++		return dev_err_probe(&bp->pdev->dev, PTR_ERR(bp->ext_fifo_ctrl),
++				     "missing external FIFO ownership syscon\n");
++
++	err = of_property_read_u32(np, "xlnx,external-fifo-control-offset",
++				   &bp->ext_fifo_ctrl_offset);
++	if (err)
++		return dev_err_probe(&bp->pdev->dev, err,
++				     "missing external FIFO ownership offset\n");
++	if (bp->ext_fifo_ctrl_offset & 3)
++		return dev_err_probe(&bp->pdev->dev, -EINVAL,
++				     "external FIFO ownership offset is not aligned\n");
++	bp->ext_fifo_pause_cfg = syscon_regmap_lookup_by_phandle(np,
++						 "xlnx,external-fifo-pause-config");
++	if (IS_ERR(bp->ext_fifo_pause_cfg))
++		return dev_err_probe(&bp->pdev->dev, PTR_ERR(bp->ext_fifo_pause_cfg),
++				     "missing external FIFO PAUSE config syscon\n");
++	err = of_property_read_u32(np, "xlnx,external-fifo-pause-config-offset",
++				   &bp->ext_fifo_pause_cfg_offset);
++	if (err || (bp->ext_fifo_pause_cfg_offset & 3))
++		return dev_err_probe(&bp->pdev->dev, err ?: -EINVAL,
++				     "invalid external FIFO PAUSE config offset\n");
++	err = of_property_read_u32(np, "xlnx,external-fifo-pause-generation",
++				   &bp->ext_fifo_pause_generation);
++	if (err)
++		return dev_err_probe(&bp->pdev->dev, err,
++				     "missing external FIFO PAUSE generation\n");
++	bp->ext_fifo_pause_quantum = 65535;
++	bp->ext_fifo_pause_refresh = 1638;
++	bp->ext_fifo_pause_xoff = 8;
++	bp->ext_fifo_pause_xon = 4;
++	bp->ext_fifo_pause_config_valid = false;
++
++	return 0;
++}
++
++static int macb_extfifo_hw_init(struct macb *bp)
++{
++	struct macb_queue *queue;
++	unsigned int q;
++	u32 ctrl, cfg;
++
++	/* BOOTSTRAP must be safe with a production PL that has no CSR. */
++	ctrl = macb_readl(bp, NCR);
++	ctrl &= ~(MACB_BIT(RE) | MACB_BIT(TE));
++	ctrl |= MACB_BIT(MPE);
++	macb_writel(bp, NCR, ctrl);
++
++	for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue)
++		queue_writel(queue, IDR, -1);
++
++	if (!(gem_readl(bp, DCFG6) & GEM_DCFG6_HOST_IF_SOFT_SELECT))
++		return dev_err_probe(&bp->pdev->dev, -EOPNOTSUPP,
++				     "GEM host interface is not software-selectable\n");
++	if (macb_extfifo_is_mdio_owner(bp)) {
++		gem_writel(bp, EXT_FIFO_IF, 0);
++		if (gem_readl(bp, EXT_FIFO_IF) & GEM_EXT_FIFO_ENABLE)
++			return dev_err_probe(&bp->pdev->dev, -EIO,
++					     "external FIFO deselection did not read back\n");
++		dev_info(&bp->pdev->dev,
++			 "MDIO-owner bootstrap; RE/TE off, MPE on, external FIFO off\n");
++		return 0;
++	}
++
++	gem_writel(bp, EXT_FIFO_IF, GEM_EXT_FIFO_ENABLE);
++	if (!(gem_readl(bp, EXT_FIFO_IF) & GEM_EXT_FIFO_ENABLE))
++		return dev_err_probe(&bp->pdev->dev, -EIO,
++				     "external FIFO selection did not read back\n");
++
++	/* UG1085 requires 32-bit host width encoding for external FIFO mode. */
++	cfg = gem_readl(bp, NCFGR);
++	cfg &= ~GEM_BF(DBW, -1L);
++	gem_writel(bp, NCFGR, cfg);
++	if (macb_extfifo_ensure_rx_policy(bp))
++		return dev_err_probe(&bp->pdev->dev, -EIO,
++				     "external FIFO CAF/PAE/DRFCS/DCPF did not read back\n");
++	macb_set_hwaddr(bp);
++
++	dev_info(&bp->pdev->dev,
++		 "external FIFO bootstrap; PL CSR untouched, DMA/NAPI/data IRQ disabled\n");
++	return 0;
++}
++
+ static int macb_probe(struct platform_device *pdev)
+ {
+ 	const struct macb_config *macb_config = &default_gem_config;
+@@ -5081,6 +5830,11 @@
+ 		bp->max_tx_length = GEM_MAX_TX_LEN;
+ 
+ 	bp->usrio = macb_config->usrio;
++	mutex_init(&bp->ext_fifo_lock);
++
++	err = macb_extfifo_parse_dt(bp, regs);
++	if (err)
++		goto err_out_free_netdev;
+ 
+ 	/* By default we set to partial store and forward mode for zynqmp.
+ 	 * Disable if not set in devicetree.
+@@ -5174,10 +5928,41 @@
+ 	err = macb_mii_init(bp);
+ 	if (err)
+ 		goto err_out_unregister_netdev;
+-
+ 	netif_carrier_off(dev);
++	if (bp->ext_fifo_management) {
++		err = macb_extfifo_hw_init(bp);
++		if (err)
++			goto err_out_mii;
++		if (bp->phy_interface == PHY_INTERFACE_MODE_SGMII &&
++		    bp->sgmii_phy) {
++			err = phy_power_on(bp->sgmii_phy);
++			if (err)
++				goto err_out_mii;
++			bp->ext_fifo_sgmii_powered = true;
++		}
++		rtnl_lock();
++		err = macb_phylink_connect(bp);
++		rtnl_unlock();
++		if (err)
++			goto err_out_extfifo_power;
++		bp->ext_fifo_phy_connected = true;
++		if (macb_extfifo_is_datapath(bp)) {
++			err = device_create_file(&pdev->dev,
++						 &dev_attr_external_fifo_reload);
++			if (err)
++				goto err_out_extfifo_phy;
++			err = device_create_file(&pdev->dev,
++						 &dev_attr_external_fifo_pause_config);
++			if (err) {
++				device_remove_file(&pdev->dev,
++						   &dev_attr_external_fifo_reload);
++				goto err_out_extfifo_phy;
++			}
++		}
++	}
+ 
+-	tasklet_setup(&bp->hresp_err_tasklet, macb_hresp_error_task);
++	if (!bp->ext_fifo_management)
++		tasklet_setup(&bp->hresp_err_tasklet, macb_hresp_error_task);
+ 
+ 	if (bp->caps & MACB_CAPS_WOL)
+ 		device_set_wakeup_capable(&bp->dev->dev, 1);
+@@ -5186,11 +5971,30 @@
+ 		    macb_is_gem(bp) ? "GEM" : "MACB", macb_readl(bp, MID),
+ 		    dev->base_addr, dev->irq, dev->dev_addr);
+ 
+-	pm_runtime_mark_last_busy(&bp->pdev->dev);
+-	pm_runtime_put_autosuspend(&bp->pdev->dev);
++	if (!bp->ext_fifo_management) {
++		pm_runtime_mark_last_busy(&bp->pdev->dev);
++		pm_runtime_put_autosuspend(&bp->pdev->dev);
++	}
+ 
+ 	return 0;
+ 
++err_out_extfifo_phy:
++	rtnl_lock();
++	phylink_stop(bp->phylink);
++	phylink_disconnect_phy(bp->phylink);
++	rtnl_unlock();
++	bp->ext_fifo_phy_connected = false;
++
++err_out_extfifo_power:
++	if (bp->ext_fifo_sgmii_powered) {
++		phy_power_off(bp->sgmii_phy);
++		bp->ext_fifo_sgmii_powered = false;
++	}
++err_out_mii:
++	mdiobus_unregister(bp->mii_bus);
++	mdiobus_free(bp->mii_bus);
++	phylink_destroy(bp->phylink);
++
+ err_out_unregister_netdev:
+ 	unregister_netdev(dev);
+ 	phy_exit(bp->sgmii_phy);
+@@ -5216,13 +6020,41 @@
+ 
+ 	if (dev) {
+ 		bp = netdev_priv(dev);
++		if (bp->ext_fifo_management) {
++			if (macb_extfifo_is_datapath(bp)) {
++				int err;
++
++				device_remove_file(&pdev->dev,
++						   &dev_attr_external_fifo_pause_config);
++				device_remove_file(&pdev->dev,
++						   &dev_attr_external_fifo_reload);
++				err = macb_extfifo_reload_prepare(bp);
++
++				if (err)
++					netdev_err(dev,
++						   "external FIFO remove quiesce failed: %d\n",
++						   err);
++			}
++			if (bp->ext_fifo_phy_connected) {
++				rtnl_lock();
++				phylink_stop(bp->phylink);
++				phylink_disconnect_phy(bp->phylink);
++				rtnl_unlock();
++				bp->ext_fifo_phy_connected = false;
++			}
++			if (bp->ext_fifo_sgmii_powered) {
++				phy_power_off(bp->sgmii_phy);
++				bp->ext_fifo_sgmii_powered = false;
++			}
++		}
+ 		unregister_netdev(dev);
+ 		phy_exit(bp->sgmii_phy);
+ 		mdiobus_unregister(bp->mii_bus);
+ 		mdiobus_free(bp->mii_bus);
+ 
+ 		device_set_wakeup_enable(&bp->pdev->dev, 0);
+-		tasklet_kill(&bp->hresp_err_tasklet);
++		if (!bp->ext_fifo_management)
++			tasklet_kill(&bp->hresp_err_tasklet);
+ 		pm_runtime_disable(&pdev->dev);
+ 		pm_runtime_dont_use_autosuspend(&pdev->dev);
+ 		pm_runtime_set_suspended(&pdev->dev);
+@@ -5240,6 +6072,10 @@
+ 	unsigned int q;
+ 	u32 ctrl, arpipmask;
+ 
++	/* Initial evaluation deliberately has no suspend/resume contract. */
++	if (bp->ext_fifo_management)
++		return -EOPNOTSUPP;
++
+ 	if (!device_may_wakeup(&bp->dev->dev))
+ 		phy_exit(bp->sgmii_phy);
+ 
+@@ -5328,6 +6164,9 @@
+ 	unsigned long flags;
+ 	unsigned int q;
+ 
++	if (bp->ext_fifo_management)
++		return -EOPNOTSUPP;
++
+ 	if (!device_may_wakeup(&bp->dev->dev))
+ 		phy_init(bp->sgmii_phy);
+ 
+--- a/Documentation/devicetree/bindings/net/cdns,macb.yaml
++++ b/Documentation/devicetree/bindings/net/cdns,macb.yaml
+@@ -119,6 +119,53 @@
+       that need to be filled, before the forwarding process is activated.
+       Width of the SRAM is platform dependent, and can be 4, 8 or 16 bytes.
+ 
++  xlnx,external-fifo-management:
++    type: boolean
++    deprecated: true
++    description:
++      Legacy evaluation-only ZynqMP GEM1 datapath role. It leaves MDIO,
++      PHY, link, clocks,
++      runtime PM and persistent MAC configuration under Linux control while
++      routing packets through the external FIFO. Normal GEM DMA, NAPI and
++      data interrupts are not used. The driver starts in bootstrap state and
++      does not access the PL control syscon until an explicit rearm operation.
++
++  xlnx,external-fifo-role:
++    enum:
++      - datapath
++      - mdio-owner
++    description:
++      Evaluation-only ZynqMP GEM0/GEM1 management role. Datapath selects the
++      external FIFO and requires PL lifecycle and PAUSE syscons. Mdio-owner
++      is restricted to GEM1, keeps MDIO, PHY, phylink and clocks alive, keeps
++      RE/TE disabled and does not reference PL lifecycle or PAUSE syscons.
++
++  xlnx,external-fifo-control:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Phandle to the PL syscon containing the ownership handshake. Bit 0 is
++      Linux READY; bit 1 is PL IDLE; bit 2 is PL ALIVE.
++
++  xlnx,external-fifo-control-offset:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Byte offset of the ownership handshake word in the referenced syscon.
++
++  xlnx,external-fifo-pause-config:
++    $ref: /schemas/types.yaml#/definitions/phandle
++    description:
++      Phandle to the PL runtime PAUSE configuration syscon.
++
++  xlnx,external-fifo-pause-config-offset:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Byte offset of the PAUSE configuration register bank.
++
++  xlnx,external-fifo-pause-generation:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Expected PL PAUSE configuration generation identity.
++
+   '#address-cells':
+     const: 1
+ 
+@@ -168,6 +215,46 @@
+         reg:
+           maxItems: 1
+ 
++  - if:
++      required:
++        - xlnx,external-fifo-management
++    then:
++      required:
++        - xlnx,external-fifo-control
++        - xlnx,external-fifo-control-offset
++        - xlnx,external-fifo-pause-config
++        - xlnx,external-fifo-pause-config-offset
++        - xlnx,external-fifo-pause-generation
++
++  - if:
++      properties:
++        xlnx,external-fifo-role:
++          const: datapath
++      required:
++        - xlnx,external-fifo-role
++    then:
++      required:
++        - xlnx,external-fifo-control
++        - xlnx,external-fifo-control-offset
++        - xlnx,external-fifo-pause-config
++        - xlnx,external-fifo-pause-config-offset
++        - xlnx,external-fifo-pause-generation
++
++  - if:
++      properties:
++        xlnx,external-fifo-role:
++          const: mdio-owner
++      required:
++        - xlnx,external-fifo-role
++    then:
++      not:
++        anyOf:
++          - required: [xlnx,external-fifo-control]
++          - required: [xlnx,external-fifo-control-offset]
++          - required: [xlnx,external-fifo-pause-config]
++          - required: [xlnx,external-fifo-pause-config-offset]
++          - required: [xlnx,external-fifo-pause-generation]
++
+ unevaluatedProperties: false
+ 
+ examples:

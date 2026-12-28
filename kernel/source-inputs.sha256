@@ -1,0 +1,4 @@
+# SHA-256 and basename; files are resolved relative to SOURCE_PACKAGE_DIR.
+cb159c18afb50cc4f0e4004362160987a6045ef0e9b702adf8a5bc0cdb7c1318  linux-xilinx_6.8.0-1035.36.dsc
+26512115972bdf017a4ac826cc7d3e9b0ba397d4f85cd330e4e4ff54c78061c8  linux-xilinx_6.8.0.orig.tar.gz
+572c213728c2a81ce5d0c69fb1146719f927a5858ce0ddab16eba76f6d09a5ca  linux-xilinx_6.8.0-1035.36.diff.gz

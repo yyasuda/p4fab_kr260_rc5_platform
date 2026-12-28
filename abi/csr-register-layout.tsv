@@ -1,0 +1,13 @@
+# csr_abi=dual-gem-datapath-v1: 32-bit registers of the PAUSE configuration block
+# (gem0_pause_config_base / gem1_pause_config_base).  Checked against the macb driver by
+# p4fab_kr260_rc5_platform and against the RTL by p4fab_kr260_rc5.
+# name	offset
+EXT_CFG_XOFF	0x00
+EXT_CFG_XON	0x04
+EXT_CFG_REFRESH	0x08
+EXT_CFG_STATUS	0x0c
+EXT_CFG_CONTROL	0x10
+EXT_CFG_ACTIVE_XOFF	0x14
+EXT_CFG_ACTIVE_XON	0x18
+EXT_CFG_ACTIVE_REFRESH	0x1c
+EXT_CFG_GENERATION	0x20

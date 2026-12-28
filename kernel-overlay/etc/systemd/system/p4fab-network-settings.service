@@ -1,0 +1,10 @@
+[Unit]
+Description=NetworkManager settings for the P4Fab ports (only under the P4Fab kernel)
+ConditionKernelVersion=@KERNEL_RELEASE@
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/install -D -m 0644 /etc/p4fab-platform/network.conf /run/NetworkManager/conf.d/90-p4fab-kernel.conf
+ExecStart=/usr/bin/install -D -m 0600 /etc/p4fab-platform/eth2.nmconnection /run/NetworkManager/system-connections/p4fab-eth2.nmconnection

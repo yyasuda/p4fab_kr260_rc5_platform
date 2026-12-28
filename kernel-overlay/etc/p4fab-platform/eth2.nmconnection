@@ -1,0 +1,13 @@
+# CPU port: up, but without an address.  Any profile of your own for eth2 has priority over this one.
+[connection]
+id=p4fab-eth2
+uuid=8b0f6f3e-6d0f-4d57-9a38-2f0d5a1c9e02
+type=ethernet
+interface-name=eth2
+autoconnect-priority=-900
+
+[ipv4]
+method=disabled
+
+[ipv6]
+method=disabled

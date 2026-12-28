@@ -1,0 +1,7 @@
+# P4Fab: GEM2 (CPU port) is always eth2.  Without this, systemd names it end2.  Only under the P4Fab kernel.
+[Match]
+Path=platform-ff0d0000.ethernet
+KernelVersion=@KERNEL_RELEASE@
+
+[Link]
+Name=eth2

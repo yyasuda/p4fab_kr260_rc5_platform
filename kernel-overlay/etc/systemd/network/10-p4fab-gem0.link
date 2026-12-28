@@ -1,0 +1,7 @@
+# P4Fab: GEM0 (J10D) is always eth0.  Without this, systemd names it end0.  Only under the P4Fab kernel.
+[Match]
+Path=platform-ff0b0000.ethernet
+KernelVersion=@KERNEL_RELEASE@
+
+[Link]
+Name=eth0

@@ -1,0 +1,7 @@
+# P4Fab: GEM1 (J10C) is always eth1.  Without this, systemd names it end1.  Only under the P4Fab kernel.
+[Match]
+Path=platform-ff0c0000.ethernet
+KernelVersion=@KERNEL_RELEASE@
+
+[Link]
+Name=eth1

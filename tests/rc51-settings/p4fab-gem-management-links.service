@@ -1,0 +1,18 @@
+[Unit]
+Description=Keep P4Fab GEM0/GEM1 management-only links administratively up
+Wants=NetworkManager.service
+After=NetworkManager.service sys-subsystem-net-devices-eth0.device sys-subsystem-net-devices-eth1.device
+Before=NetworkManager-wait-online.service network-online.target
+ConditionPathExists=/sys/class/net/eth0
+ConditionPathExists=/sys/class/net/eth1
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip link set dev eth0 addrgenmode none
+ExecStart=/usr/sbin/ip link set dev eth1 addrgenmode none
+ExecStart=/usr/sbin/ip link set dev eth0 up
+ExecStart=/usr/sbin/ip link set dev eth1 up
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=Examine the kernel log after the boot and every hour (only under the P4Fab kernel)
+ConditionKernelVersion=@KERNEL_RELEASE@
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1h
+AccuracySec=1min

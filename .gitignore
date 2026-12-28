@@ -1,0 +1,29 @@
+# Build outputs and downloads. Everything here is made on the user's Host.
+/downloads/
+/build/
+/out/
+/release/
+*.fit
+*.uimg
+*.dtb
+*.ko
+*.bin
+*.BIN
+*.zst
+*.gz
+*.deb
+*.dsc
+Image
+initrd.img*
+initramfs*.img
+vmlinu[xz]*
+System.map*
+Module.symvers
+__pycache__/
+*.pyc
+# Never publish: these belong to one user or one machine.
+*.lic
+*.pem
+id_rsa*
+id_ed25519*
+*.log

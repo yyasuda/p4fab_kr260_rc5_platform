@@ -1,0 +1,15 @@
+[Unit]
+Description=Keep the P4Fab ports eth0 and eth1 up (only under the P4Fab kernel)
+ConditionKernelVersion=@KERNEL_RELEASE@
+After=NetworkManager.service sys-subsystem-net-devices-eth0.device sys-subsystem-net-devices-eth1.device
+Before=NetworkManager-wait-online.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# udev renames the ports; a port that never appears must be a failed unit, not a skipped one.
+ExecStartPre=/usr/bin/udevadm wait --timeout=30 /sys/class/net/eth0 /sys/class/net/eth1
+ExecStart=/usr/sbin/ip link set dev eth0 addrgenmode none
+ExecStart=/usr/sbin/ip link set dev eth1 addrgenmode none
+ExecStart=/usr/sbin/ip link set dev eth0 up
+ExecStart=/usr/sbin/ip link set dev eth1 up

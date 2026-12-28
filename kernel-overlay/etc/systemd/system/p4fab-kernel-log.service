@@ -1,0 +1,8 @@
+[Unit]
+Description=Examine and record the kernel log (only under the P4Fab kernel)
+ConditionKernelVersion=@KERNEL_RELEASE@
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /etc/p4fab-platform/kernel-log.py
