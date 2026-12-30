@@ -1,5 +1,7 @@
 # P4Fab KR260 Linux platform
 
+（このリポジトリは AI 支援によって作成されたもので、今後の AI coding のために AI が読むことを想定して作られています。人間にとって読みやすい形の資料は別途作成する予定です）
+
 P4Fab KR260 RC5.2の1段階目です。新規導入とRC5.1からの移行は、代表条件で実機確認しました（2026-12-28）。確認の範囲は各手順書の冒頭にあります。sourceだけを配布します。
 
 KR260でP4Fabを動かすためのLinux（kernel、modules、initramfs、DTB、FIT、boot script）をsourceから作り、標準のUbuntu 24.04に追加するrepositoryです。Vivado、VNP4、FPGAの成果物、P4Runtime Serverは要りません。
