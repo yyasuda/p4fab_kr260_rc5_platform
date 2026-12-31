@@ -10,8 +10,8 @@ P4Fabの構築は2段階です。
 
 | 段階 | Repository | 内容 |
 |---|---|---|
-| **1** | **これ**（`p4fab_kr260_rc5_platform`） | Linux platform。hardware ABIの正本 |
-| 2 | `p4fab_kr260_rc5` | FPGA、P4、P4Runtime Server |
+| **1** | **これ**（[`p4fab_kr260_rc5_platform`](https://github.com/yyasuda/p4fab_kr260_rc5_platform)） | Linux platform。hardware ABIの正本 |
+| 2 | [`p4fab_kr260_rc5`](https://github.com/yyasuda/p4fab_kr260_rc5) | FPGA、P4、P4Runtime Server |
 
 **2つとも同じtag `rc5.2`を使います。** 2段階目には、AMD Vivado 2026.1とVNP4 2.5のlicenseが要ります。VNP4の評価licenseで作ったFPGAは、load後およそ48時間で転送が止まることがあります。検証していない項目は、2段階目の`KNOWN_LIMITATIONS.md`にまとめてあります。
 
