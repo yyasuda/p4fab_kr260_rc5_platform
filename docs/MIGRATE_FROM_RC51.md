@@ -2,6 +2,8 @@
 
 RC5.1（公開していない以前の版）が動いているKR260を、RC5.2へ移す手順です。RC5.1のfileは消さずに残します。新品のKR260は[INSTALL_NEW.md](INSTALL_NEW.md)を使ってください。
 
+**1段階目はtag `rc5.2`、2段階目はtag `rc5.3`を使います。** 途中でcloneする1段階目の中の文書は古いので、最後まで[`main`のこの文書](https://github.com/yyasuda/p4fab_kr260_rc5_platform/blob/main/docs/MIGRATE_FROM_RC51.md)を見て進めてください。
+
 > **確認の範囲：** 1〜5と7は、RC5.1が動いている開発機で、この文書のcommandを実機で実行しました（2026-12-28。kernelとFPGAは、先に同じ手順でbuildしたものを使用）。6は、その機体がすでに1.07で起動していたので、確認だけをしました。
 >
 > 「戻すとき」の標準Ubuntuへのrollbackとuninstallは、新規に導入した別のmicroSDで確認しました。**RC5.1から移行した機体では、RC5.2専用のkernel名を使う版のrollbackとuninstallは未確認です。** RC5.1へ戻す`rollback-platform.sh previous`も、この版では未確認です（RC5.1と同じkernel名を使っていた前の版では確認しました）。
@@ -25,7 +27,7 @@ RC5.2が安定して動くまでは、次のものを残しておきます。
 - `/boot/firmware`にあるRC5.1のFITと、`boot.scr.uimg.p4fab-prev`
 - `~/p4fab-runtime`のRC5.1のpackage
 
-**RC5.1のkernelではRC5.1のinstallerとpackageを、RC5.2のkernelではRC5.2のものを使います。** RC5.2のinstallerは、違う組合せをServer停止より前に拒否します。RC5.1のinstallerもRC5.2のkernelではFPGAを書き換えませんが、止まるのはServerを停止した後です。packageの中の`p4fab-load`と`load.sh`は、直接実行しないでください。RC5.1のものは、合わないkernelでも書き込むことがあります。
+**RC5.1のkernelではRC5.1のinstallerとpackageを、RC5.2のkernelではRC5.2以降のものを使います。** RC5.2のinstallerは、違う組合せをServer停止より前に拒否します。RC5.1のinstallerもRC5.2のkernelではFPGAを書き換えませんが、止まるのはServerを停止した後です。packageの中の`p4fab-load`と`load.sh`は、直接実行しないでください。RC5.1のものは、合わないkernelでも書き込むことがあります。
 
 `<iface>`は管理用USB Ethernetの名前、`<user>`と`<address>`はKR260のloginとaddressです。
 
@@ -144,9 +146,9 @@ sudo target/install-platform.sh . <iface>        # INSTALL_PLATFORM_PASS id=<id>
 
 [BOOTFW_UPDATE.md](BOOTFW_UPDATE.md)に従います。旧BootFWと同定できない場合は、更新せずに止まります。1.07へ更新した後は、旧BootFWへ戻しません。
 
-## 7. RC5.2のruntimeを作って導入する
+## 7. RC5.3のruntimeを作って導入する
 
-[INSTALL_NEW.md](INSTALL_NEW.md)の7〜9と同じです。RC5.1のpackageは使えません。RC5.2のrepositoryで作り直します。RC5.1とは別のdirectoryにcloneし、packageも別の場所に保存してください。
+[INSTALL_NEW.md](INSTALL_NEW.md)の7〜9と同じです。RC5.1のpackageは使えません。2段階目のrepository（tag `rc5.3`）で作り直します。RC5.1とは別のdirectoryにcloneし、packageも別の場所に保存してください。
 
 ## 戻すとき
 

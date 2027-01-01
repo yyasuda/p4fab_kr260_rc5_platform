@@ -2,7 +2,9 @@
 
 P4Fabを入れたことがないKR260のための手順です。以前のP4Fabが入っている機体は[MIGRATE_FROM_RC51.md](MIGRATE_FROM_RC51.md)を使ってください。`<…>`は自分の環境の値に置き換えます。
 
-> **確認の範囲：** 3〜10は、AMD公式1.07で起動しているKR260で、この文書のcommandを実機で実行しました（2026-12-28。kernelとFPGAは、先に同じ手順でbuildしたものを使用）。1と2は、同じ内容の設定を以前に実機で行いましたが、この文書のとおりには通していません。11の自動更新を有効にした長期運用と、**工場出荷時のBootFWからの更新は未確認です。** 2つのrepositoryは、どちらもtag `rc5.2`を使います。
+> **確認の範囲：** 3〜10は、AMD公式1.07で起動しているKR260で、この文書のcommandを実機で実行しました（2026-12-28。kernelとFPGAは、先に同じ手順でbuildしたものを使用）。1と2は、同じ内容の設定を以前に実機で行いましたが、この文書のとおりには通していません。11の自動更新を有効にした長期運用と、**工場出荷時のBootFWからの更新は未確認です。** この確認では、2段階目もRC5.2でした。
+
+**1段階目はtag `rc5.2`、2段階目はtag `rc5.3`を使います。** 途中でcloneする1段階目の中の文書は古いので、最後まで[`main`のこの文書](https://github.com/yyasuda/p4fab_kr260_rc5_platform/blob/main/docs/INSTALL_NEW.md)を見て進めてください。
 
 ## 用意するもの
 
@@ -151,7 +153,7 @@ make verify  RELEASE=<同じdirectory>/platform-single/release
 2段階目のrepositoryを使います。必要なtool、設定項目、commandの詳細は、そのrepositoryの`RUNTIME_BUILD_PROCEDURE.md`が正本です。
 
 ```
-git clone --recurse-submodules --branch rc5.2 https://github.com/yyasuda/p4fab_kr260_rc5.git
+git clone --recurse-submodules --branch rc5.3 https://github.com/yyasuda/p4fab_kr260_rc5.git
 cd p4fab_kr260_rc5
 scripts/check_platform_compatibility.sh <1段階目のrepository>      # 2つの版が合うこと
 cp config/local.mk.example config/local.mk                       # Vivadoとlicenseのpathを書く
