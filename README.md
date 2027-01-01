@@ -1,19 +1,19 @@
 # P4Fab KR260 Linux platform
 
-（このリポジトリは AI 支援によって作成されたもので、今後の AI coding のために AI が読むことを想定して作られています。人間にとって読みやすい形の資料は別途作成する予定です）
-
-P4Fab KR260 RC5.2の1段階目です。新規導入とRC5.1からの移行は、代表条件で実機確認しました（2026-12-28）。確認の範囲は各手順書の冒頭にあります。sourceだけを配布します。
+（このリポジトリは AI 支援によって作成されたもので、今後の AI coding のために AI が読むことを想定して作られています。[P4Fab/FPGA Overview](https://hackmd.io/@yyasuda/HytjXe4fmg) に人間にとって読みやすい形の概説があります。）
 
 KR260でP4Fabを動かすためのLinux（kernel、modules、initramfs、DTB、FIT、boot script）をsourceから作り、標準のUbuntu 24.04に追加するrepositoryです。Vivado、VNP4、FPGAの成果物、P4Runtime Serverは要りません。
 
-P4Fabの構築は2段階です。
+P4Fabの構築は2つのステップに分かれています。このrepositoryは1段階目にあたります。
 
 | 段階 | Repository | 内容 |
 |---|---|---|
-| **1** | [`p4fab_kr260_rc5_platform`](https://github.com/yyasuda/p4fab_kr260_rc5_platform) (本repository) | Linux platform。hardware ABIの正本。 |
-| 2 | [`p4fab_kr260_rc5`](https://github.com/yyasuda/p4fab_kr260_rc5) | FPGA、P4、P4Runtime Server |
+| **1** | [`p4fab_kr260_rc5_platform`](https://github.com/yyasuda/p4fab_kr260_rc5_platform) | Linux platform（kernel、modules、initramfs、DTB、FIT、起動設定）。hardware ABIの正本。 |
+| 2 | [`p4fab_kr260_rc5`](https://github.com/yyasuda/p4fab_kr260_rc5) (本repositry) | FPGA、P4、P4Runtime Server |
 
 **2つとも同じtag `rc5.2`を使います。** 2段階目には、AMD Vivado 2026.1とVNP4 2.5のlicenseが要ります。VNP4の評価licenseで作ったFPGAは、load後およそ48時間で転送が止まることがあります。検証していない項目は、2段階目の`KNOWN_LIMITATIONS.md`にまとめてあります。
+
+新規導入とRC5.1からの移行は、代表条件で実機確認しました（2026-12-28）。確認の範囲は各手順書の冒頭にあります。sourceだけを配布します。
 
 BootFWは**AMD標準の1.07**を使います。独自の`BOOT.BIN`は作りません。1.07以外では検証していません。
 
